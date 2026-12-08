@@ -400,6 +400,24 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    const char* handshake_worker_threads =
+        std::getenv("MC_HANDSHAKE_WORKER_THREADS");
+    if (handshake_worker_threads) {
+        try {
+            int val = std::stoi(handshake_worker_threads);
+            if (val > 0 && val <= 256) {
+                config.handshake_worker_threads = val;
+            } else {
+                LOG(WARNING) << "Ignore value from environment variable "
+                                "MC_HANDSHAKE_WORKER_THREADS";
+            }
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Invalid MC_HANDSHAKE_WORKER_THREADS environment "
+                            "value: "
+                         << handshake_worker_threads << ". Error: " << e.what();
+        }
+    }
+
     const char* handshake_connect_timeout =
         std::getenv("MC_HANDSHAKE_CONNECT_TIMEOUT");
     if (handshake_connect_timeout) {
@@ -785,6 +803,19 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    const char* endpoint_idle_timeout_env =
+        std::getenv("MC_ENDPOINT_IDLE_TIMEOUT");
+    if (endpoint_idle_timeout_env) {
+        char* end = nullptr;
+        unsigned long long val =
+            std::strtoull(endpoint_idle_timeout_env, &end, 10);
+        if (end != endpoint_idle_timeout_env && *end == '\0')
+            config.endpoint_idle_timeout_s = val;
+        else
+            LOG(WARNING) << "Ignore value from environment variable "
+                            "MC_ENDPOINT_IDLE_TIMEOUT";
+    }
+
     const char* endpoint_store_type_env = std::getenv("MC_ENDPOINT_STORE_TYPE");
     if (endpoint_store_type_env) {
         if (strcmp(endpoint_store_type_env, "FIFO") == 0) {
@@ -944,6 +975,7 @@ void dumpGlobalConfig() {
     LOG(INFO) << "max_cqe = " << config.max_cqe;
     LOG(INFO) << "max_ep_per_ctx = " << config.max_ep_per_ctx;
     LOG(INFO) << "num_qp_per_ep = " << config.num_qp_per_ep;
+    LOG(INFO) << "endpoint_idle_timeout_s = " << config.endpoint_idle_timeout_s;
     LOG(INFO) << "max_sge = " << config.max_sge;
     LOG(INFO) << "max_wr = " << config.max_wr;
     LOG(INFO) << "rdma_signal_interval = " << config.rdma_signal_interval;

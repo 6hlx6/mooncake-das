@@ -28,6 +28,7 @@
 
 #include "config.h"
 #include "memory_location.h"
+#include "cq_timeout_diagnostic.h"
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 #include "adaptive_congestion_control_config.h"
@@ -466,6 +467,12 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
 #endif
 {
     collective_slice_queue_.resize(worker_count_);
+    keepalive_schedule_.resize(worker_count_);
+    keepalive_inbox_.resize(worker_count_);
+    keepalive_inbox_pending_ =
+        std::make_unique<std::atomic<bool>[]>(worker_count_);
+    for (int i = 0; i < worker_count_; ++i)
+        keepalive_inbox_pending_[i].store(false, std::memory_order_relaxed);
     for (int i = 0; i < worker_count_; ++i)
         worker_thread_.emplace_back(
             std::thread(std::bind(&WorkerPool::transferWorker, this, i)));
@@ -1091,10 +1098,35 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     int wr_retired = 0;
     const bool use_fifo = globalConfig().rdma_signal_interval > 1;
     std::vector<Transport::Slice *> drained;
+    // keepalive 失败的端点。这里只保存裸指针，释放 qp_depth 之后不再解引用：
+    // deleteEndpointByPtr() 只拿它和仍存活的映射做指针比较。
+    std::vector<RdmaEndPoint *> failed_keepalives;
     for (int i = 0; i < nr_poll; ++i) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+        // keepalive 由端点自己持有，不进入投递 FIFO，也不能交给
+        // processCompletions。成功表示对端 QP 有应答；flush 表示端点已在销毁。
+        // 其他错误（对端消失后约 0.6s 的 retry exceeded）则回收空闲端点，
+        // 且不启动连接暂停：如果对端其实还活着，下一次传输会立刻重连。
+        RdmaEndPoint *keepalive_endpoint = completed->rdma.endpoint;
+        if (keepalive_endpoint &&
+            keepalive_endpoint->isKeepaliveSlice(completed)) {
+            if (completed->rdma.qp_depth)
+                completed->rdma.qp_depth->fetch_sub(1,
+                                                    std::memory_order_acq_rel);
+            wr_retired += 1;
+            if (wc[i].status != IBV_WC_SUCCESS &&
+                wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                LOG(WARNING) << "RDMA keepalive to " << completed->peerNicPath()
+                             << " on " << context_.deviceName()
+                             << " failed: " << ibv_wc_status_str(wc[i].status)
+                             << " (vendor_err " << wc[i].vendor_err
+                             << "); retiring idle endpoint";
+                failed_keepalives.push_back(keepalive_endpoint);
+            }
+            continue;
+        }
         drained.clear();
         if (use_fifo && completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
@@ -1127,6 +1159,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (wr_retired)
         context_.cqOutstandingCount(cq_index)->fetch_sub(
             wr_retired, std::memory_order_acq_rel);
+
+    for (auto *endpoint : failed_keepalives)
+        context_.deleteEndpointByPtr(endpoint, /*pause_connect=*/false);
 
     if (!wc_list.empty())
         processCompletions(thread_id, wc_list, defer_local_redispatch);
@@ -1532,6 +1567,40 @@ bool WorkerPool::hasOutstandingCq(int thread_id) {
                std::memory_order_relaxed) > 0;
 }
 
+void WorkerPool::registerEndpointForKeepalive(
+    const std::shared_ptr<RdmaEndPoint> &endpoint,
+    const std::string &peer_nic_path) {
+    if (!endpoint || worker_count_ <= 0) return;
+    const int owner = postingThreadForPeer(peer_nic_path);
+    if (owner < 0 || owner >= worker_count_) return;
+    {
+        std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[owner]);
+        keepalive_inbox_[owner].push_back(endpoint);
+    }
+    keepalive_inbox_pending_[owner].store(true, std::memory_order_release);
+}
+
+void WorkerPool::serviceKeepalives(int thread_id, uint64_t now_ns) {
+    const uint64_t idle_ns =
+        globalConfig().endpoint_idle_timeout_s * 1000000000ull;
+    if (!idle_ns) return;
+    auto &schedule = keepalive_schedule_[thread_id];
+    if (keepalive_inbox_pending_[thread_id].load(std::memory_order_acquire) &&
+        keepalive_inbox_pending_[thread_id].exchange(
+            false, std::memory_order_acq_rel)) {
+        std::vector<std::weak_ptr<RdmaEndPoint>> inbox;
+        {
+            std::lock_guard<std::mutex> lock(
+                worker_slice_queue_lock_[thread_id]);
+            inbox.swap(keepalive_inbox_[thread_id]);
+        }
+        for (auto &endpoint : inbox)
+            schedule.add(std::move(endpoint), now_ns + idle_ns);
+    }
+    schedule.service(now_ns, idle_ns,
+                     [](RdmaEndPoint &endpoint) { endpoint.postKeepalive(); });
+}
+
 void WorkerPool::transferWorker(int thread_id) {
     bindToSocket(numa_socket_id_);
     // Busy-poll this long after the pool goes idle before parking
@@ -1540,6 +1609,9 @@ void WorkerPool::transferWorker(int thread_id) {
         globalConfig().rdma_worker_idle_spin_us * 1000;
     uint64_t last_wait_ts = getCurrentTimeInNano();
     while (workers_running_.load(std::memory_order_relaxed)) {
+        // Before the idle check: a posted keepalive is an outstanding CQE, so
+        // the worker stays awake to poll its completion.
+        serviceKeepalives(thread_id, getCurrentTimeInNano());
         auto processed_slice_count =
             processed_slice_count_.load(std::memory_order_relaxed);
         auto submitted_slice_count =
@@ -1873,10 +1945,7 @@ GidRefreshResult WorkerPool::refreshPublishedLocalGid() {
 void WorkerPool::monitorWorker() {
     bindToSocket(numa_socket_id_);
     auto last_reset_ts = getCurrentTimeInNano();
-    uint64_t outstanding_since_ns = 0;
-    uint64_t last_timeout_log_ns = 0;
-    uint64_t last_processed_count =
-        processed_slice_count_.load(std::memory_order_relaxed);
+    CqTimeoutDiagnostic cq_timeout_diagnostic;
     while (workers_running_) {
         const uint64_t current_ts =
             static_cast<uint64_t>(getCurrentTimeInNano());
@@ -1908,95 +1977,71 @@ void WorkerPool::monitorWorker() {
         }
         const uint64_t processed_count =
             processed_slice_count_.load(std::memory_order_relaxed);
-        if (processed_count != last_processed_count) {
-            last_processed_count = processed_count;
-            outstanding_since_ns =
-                cq_outstanding > 0 ? current_ts : static_cast<uint64_t>(0);
-        }
-        if (cq_outstanding > 0) {
-            if (outstanding_since_ns == 0) outstanding_since_ns = current_ts;
+        const uint64_t submitted_count =
+            submitted_slice_count_.load(std::memory_order_relaxed);
+        const uint64_t last_poll_ts =
+            last_poll_ts_ns_.load(std::memory_order_relaxed);
+        const auto timeout = cq_timeout_diagnostic.observe(
+            current_ts, cq_outstanding, processed_count, last_poll_ts);
+        if (timeout.report) {
+            LOG(ERROR)
+                << "CQ completion timeout diagnostic: context="
+                << context_.deviceName() << ", outstanding=" << cq_outstanding
+                << ", cq_nonzero_age_ms=" << timeout.cq_nonzero_age_ms
+                << ", no_progress_age_ms=" << timeout.no_progress_age_ms
+                << ", poll_gap_ms=" << timeout.poll_gap_ms
+                << ", last_poll_interval_ms="
+                << last_poll_interval_ns_.load(std::memory_order_relaxed) /
+                       1000000
+                << ", max_poll_interval_ms="
+                << max_poll_interval_ns_.load(std::memory_order_relaxed) /
+                       1000000
+                << ", submitted=" << submitted_count
+                << ", processed=" << processed_count;
 
-            const uint64_t outstanding_age_ns =
-                current_ts - outstanding_since_ns;
-            const uint64_t last_poll_ts =
-                last_poll_ts_ns_.load(std::memory_order_relaxed);
-            const uint64_t poll_gap_ns =
-                last_poll_ts > 0 && current_ts > last_poll_ts
-                    ? current_ts - last_poll_ts
-                    : 0;
-
-            // Log a stalled poller quickly, and also log at the same 30-second
-            // boundary used by TransferEnginePy when polling continues.
-            const bool poll_stalled = poll_gap_ns >= 5ULL * 1000 * 1000 * 1000;
-            const bool transfer_timed_out =
-                outstanding_age_ns >= 30ULL * 1000 * 1000 * 1000;
-            if ((poll_stalled || transfer_timed_out) &&
-                current_ts - last_timeout_log_ns >= 5ULL * 1000 * 1000 * 1000) {
-                LOG(ERROR)
-                    << "CQ completion timeout diagnostic: context="
-                    << context_.deviceName()
-                    << ", outstanding=" << cq_outstanding
-                    << ", outstanding_age_ms=" << outstanding_age_ns / 1000000
-                    << ", poll_gap_ms=" << poll_gap_ns / 1000000
-                    << ", last_poll_interval_ms="
-                    << last_poll_interval_ns_.load(std::memory_order_relaxed) /
-                           1000000
-                    << ", max_poll_interval_ms="
-                    << max_poll_interval_ns_.load(std::memory_order_relaxed) /
-                           1000000
-                    << ", submitted="
-                    << submitted_slice_count_.load(std::memory_order_relaxed)
-                    << ", processed="
-                    << processed_slice_count_.load(std::memory_order_relaxed);
-
-                if (globalConfig().track_rdma_posted_slices) {
-                    struct StuckGroup {
-                        size_t slice_count = 0;
-                        uint64_t total_bytes = 0;
-                        uint64_t oldest_post_ts = 0;
-                        void *sample_source_addr = nullptr;
-                        uint64_t sample_dest_addr = 0;
-                    };
-                    std::unordered_map<std::string, StuckGroup> stuck_groups;
-                    {
-                        std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-                        for (auto *slice : posted_slices_) {
-                            auto &group = stuck_groups[slice->peerNicPath()];
-                            group.slice_count++;
-                            group.total_bytes += slice->length;
-                            if (group.oldest_post_ts == 0 ||
-                                static_cast<uint64_t>(slice->ts) <
-                                    group.oldest_post_ts) {
-                                group.oldest_post_ts =
-                                    static_cast<uint64_t>(slice->ts);
-                                group.sample_source_addr = slice->source_addr;
-                                group.sample_dest_addr = slice->rdma.dest_addr;
-                            }
+            if (globalConfig().track_rdma_posted_slices) {
+                struct StuckGroup {
+                    size_t slice_count = 0;
+                    uint64_t total_bytes = 0;
+                    uint64_t oldest_post_ts = 0;
+                    void *sample_source_addr = nullptr;
+                    uint64_t sample_dest_addr = 0;
+                };
+                std::unordered_map<std::string, StuckGroup> stuck_groups;
+                {
+                    std::lock_guard<std::mutex> lock(posted_slices_mutex_);
+                    for (auto *slice : posted_slices_) {
+                        auto &group = stuck_groups[slice->peerNicPath()];
+                        group.slice_count++;
+                        group.total_bytes += slice->length;
+                        if (group.oldest_post_ts == 0 ||
+                            static_cast<uint64_t>(slice->ts) <
+                                group.oldest_post_ts) {
+                            group.oldest_post_ts =
+                                static_cast<uint64_t>(slice->ts);
+                            group.sample_source_addr = slice->source_addr;
+                            group.sample_dest_addr = slice->rdma.dest_addr;
                         }
                     }
-                    for (const auto &entry : stuck_groups) {
-                        const auto &group = entry.second;
-                        const uint64_t oldest_age_ms =
-                            group.oldest_post_ts > 0 &&
-                                    current_ts > group.oldest_post_ts
-                                ? (current_ts - group.oldest_post_ts) / 1000000
-                                : 0;
-                        LOG(ERROR)
-                            << "CQ stuck transfer group: context="
-                            << context_.deviceName()
-                            << ", peer_nic=" << entry.first
-                            << ", slices=" << group.slice_count
-                            << ", bytes=" << group.total_bytes
-                            << ", oldest_post_age_ms=" << oldest_age_ms
-                            << ", sample_source_addr="
-                            << group.sample_source_addr << ", sample_dest_addr="
-                            << reinterpret_cast<void *>(group.sample_dest_addr);
-                    }
                 }
-                last_timeout_log_ns = current_ts;
+                for (const auto &entry : stuck_groups) {
+                    const auto &group = entry.second;
+                    const uint64_t oldest_age_ms =
+                        group.oldest_post_ts > 0 &&
+                                current_ts > group.oldest_post_ts
+                            ? (current_ts - group.oldest_post_ts) / 1000000
+                            : 0;
+                    LOG(ERROR)
+                        << "CQ stuck transfer group: context="
+                        << context_.deviceName() << ", peer_nic=" << entry.first
+                        << ", slices=" << group.slice_count
+                        << ", bytes=" << group.total_bytes
+                        << ", oldest_post_age_ms=" << oldest_age_ms
+                        << ", sample_source_addr=" << group.sample_source_addr
+                        << ", sample_dest_addr="
+                        << reinterpret_cast<void *>(group.sample_dest_addr);
+                }
             }
-        } else {
-            outstanding_since_ns = 0;
         }
 
         struct epoll_event event;
