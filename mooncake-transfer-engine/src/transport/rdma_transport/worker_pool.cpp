@@ -1166,7 +1166,8 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             expanded.wr_id = reinterpret_cast<uint64_t>(drained[j]);
             if (j + 1 < drained.size()) expanded.status = prefix_status;
             if (owner && owner->isKeepaliveSlice(drained[j])) {
-                ++keepalives_completed;
+                // False when teardown already retired this probe.
+                if (owner->retireInflightKeepalive()) ++keepalives_completed;
                 if (expanded.status == IBV_WC_RETRY_EXC_ERR) {
                     failed_keepalives.push_back(owner);
                 } else if (expanded.status != IBV_WC_SUCCESS &&
@@ -1178,21 +1179,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             wc_list.push_back(expanded);
         }
     }
-    if (keepalives_completed) {
+    if (keepalives_completed)
         keepalive_completed_count_.fetch_add(keepalives_completed,
                                              std::memory_order_relaxed);
-        // Release probes first so a torn sample cannot hide a stalled WR.
-        uint64_t current =
-            keepalive_outstanding_count_.load(std::memory_order_relaxed);
-        while (current > 0) {
-            const uint64_t dec =
-                current < keepalives_completed ? current : keepalives_completed;
-            if (keepalive_outstanding_count_.compare_exchange_weak(
-                    current, current - dec, std::memory_order_relaxed,
-                    std::memory_order_relaxed))
-                break;
-        }
-    }
     if (wr_retired)
         context_.cqOutstandingCount(cq_index)->fetch_sub(
             wr_retired, std::memory_order_acq_rel);
@@ -1635,6 +1624,23 @@ void WorkerPool::registerEndpointForKeepalive(
     keepalive_inbox_pending_[owner].store(true, std::memory_order_release);
 }
 
+void WorkerPool::noteKeepalivePosted() {
+    keepalive_outstanding_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WorkerPool::releaseKeepaliveOutstanding(uint64_t count) {
+    if (count == 0) return;
+    uint64_t current =
+        keepalive_outstanding_count_.load(std::memory_order_relaxed);
+    while (current > 0) {
+        const uint64_t dec = current < count ? current : count;
+        if (keepalive_outstanding_count_.compare_exchange_weak(
+                current, current - dec, std::memory_order_relaxed,
+                std::memory_order_relaxed))
+            break;
+    }
+}
+
 void WorkerPool::disableKeepalives(const char *reason) {
     if (keepalive_enabled_.exchange(false, std::memory_order_relaxed))
         LOG(WARNING) << "Disabling endpoint keepalives on "
@@ -1668,12 +1674,7 @@ void WorkerPool::serviceKeepalives(int thread_id, uint64_t now_ns) {
     }
     schedule.service(now_ns, idle_ns, [this](RdmaEndPoint &endpoint) {
         if (!keepalive_enabled_.load(std::memory_order_relaxed)) return;
-        bool posted = false;
-        if (int rc = endpoint.postKeepalive(&posted))
-            disableKeepalives(strerror(rc));
-        else if (posted)
-            keepalive_outstanding_count_.fetch_add(1,
-                                                   std::memory_order_relaxed);
+        if (int rc = endpoint.postKeepalive()) disableKeepalives(strerror(rc));
     });
 }
 

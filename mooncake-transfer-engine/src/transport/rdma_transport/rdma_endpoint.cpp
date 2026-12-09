@@ -14,6 +14,8 @@
 
 #include "transport/rdma_transport/rdma_endpoint.h"
 
+#include "transport/rdma_transport/worker_pool.h"
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -210,6 +212,9 @@ int RdmaEndPoint::deconstructLocked() {
         if (ret) return ret;
     }
     peer_notify_qp_num_ = 0;
+    // No CQE follows QP destruction, so an inflight probe must be released
+    // here or keepalive_outstanding_count_ leaks.
+    retireInflightKeepaliveLocked();
     // Adjust cq_outstanding_ before destroying QPs, so the counter is
     // always corrected even if ibv_destroy_qp fails and we return early.
     // Every posted WR is charged to the CQ: flush generates a CQE even for
@@ -1356,10 +1361,28 @@ int RdmaEndPoint::postKeepalive(bool *posted) {
         if (use_fifo) posted_fifo_[0].pop_back();
         wr_depth_list_[0].fetch_sub(1, std::memory_order_acq_rel);
         cq_outstanding_->fetch_sub(1, std::memory_order_acq_rel);
+    } else if (context_.worker_pool_) {
+        // Charge before dropping lock_ so teardown cannot miss the probe.
+        keepalive_inflight_.store(true, std::memory_order_release);
+        context_.worker_pool_->noteKeepalivePosted();
+        if (posted) *posted = true;
     } else if (posted) {
         *posted = true;
     }
     return rc;
+}
+
+bool RdmaEndPoint::retireInflightKeepaliveLocked() {
+    if (!keepalive_inflight_.exchange(false, std::memory_order_acq_rel))
+        return false;
+    if (context_.worker_pool_)
+        context_.worker_pool_->releaseKeepaliveOutstanding(1);
+    return true;
+}
+
+bool RdmaEndPoint::retireInflightKeepalive() {
+    RWSpinlock::WriteGuard guard(lock_);
+    return retireInflightKeepaliveLocked();
 }
 
 bool RdmaEndPoint::retireAfterKeepaliveFailure(bool &pause_connect) {

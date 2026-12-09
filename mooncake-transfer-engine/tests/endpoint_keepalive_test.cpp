@@ -86,6 +86,11 @@ class RdmaEndPointTestPeer {
         delete[] ep.wr_depth_list_;
         ep.wr_depth_list_ = nullptr;
     }
+    // Leave QP pointers null so deconstruct still drops inflight WRs
+    // without calling ibv_destroy_qp.
+    static void dropQps(RdmaEndPoint &ep) {
+        for (auto &qp : ep.qp_list_) qp = nullptr;
+    }
 };
 class WorkerPoolTestPeer {
    public:
@@ -566,6 +571,20 @@ TEST_P(KeepaliveCompletionTest, ServiceTracksInflightProbeUntilCompletion) {
     EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
     EXPECT_EQ(WorkerPoolTestPeer::probeProgress(*pool_), 1u);
     EXPECT_EQ(ctx_->cqOutstandingCount(0)->load(), 0);
+}
+
+TEST_P(KeepaliveCompletionTest, DestroyWithoutCqeReleasesProbeOutstanding) {
+    pool_->registerEndpointForKeepalive(ep_, path_);
+    const uint64_t now = getCurrentTimeInNano();
+    WorkerPoolTestPeer::service(*pool_, now);
+    WorkerPoolTestPeer::service(*pool_, now + 2 * kSecond);
+    ASSERT_EQ(posts_, 1);
+    ASSERT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 1u);
+    RdmaEndPointTestPeer::dropQps(*ep_);
+    ASSERT_EQ(ep_->deconstruct(), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
+    ASSERT_EQ(ep_->deconstruct(), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::probeOutstanding(*pool_), 0u);
 }
 
 TEST_P(KeepaliveCompletionTest, DisabledSettingPostsNothing) {

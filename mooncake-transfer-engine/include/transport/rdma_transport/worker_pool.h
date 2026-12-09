@@ -98,6 +98,10 @@ class WorkerPool {
         const std::shared_ptr<RdmaEndPoint> &endpoint,
         const std::string &peer_nic_path);
 
+    // Probe outstanding is charged under the endpoint lock at post time.
+    void noteKeepalivePosted();
+    void releaseKeepaliveOutstanding(uint64_t count);
+
    private:
     using SliceList = std::vector<Transport::Slice *>;
 

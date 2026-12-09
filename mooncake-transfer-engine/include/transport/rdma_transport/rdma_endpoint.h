@@ -209,6 +209,9 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // only when all data QPs are idle and ready ACK has completed. *posted is
     // true only when a probe was actually queued.
     int postKeepalive(bool *posted = nullptr);
+    // One-shot release of an inflight probe. Teardown calls this because
+    // destroying a QP does not generate the probe CQE.
+    bool retireInflightKeepalive();
     bool isKeepaliveSlice(const Transport::Slice *slice) const {
         return keepalive_slice_ && slice == keepalive_slice_.get();
     }
@@ -333,8 +336,12 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     uint64_t business_post_generation_ = 0;
     uint64_t keepalive_business_generation_ = 0;
     std::atomic<bool> keepalive_registered_{false};
+    // Set only after a successful post while lock_ is held.
+    std::atomic<bool> keepalive_inflight_{false};
     bool finish_destroy_timeout_logged_ = false;
     int finish_destroy_retries_ = 0;
+
+    bool retireInflightKeepaliveLocked();
 };
 
 }  // namespace mooncake
