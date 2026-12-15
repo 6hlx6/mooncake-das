@@ -988,7 +988,8 @@ void WorkerPool::performPostSend(int thread_id) {
 #endif
                 context_.deleteEndpointByPtr(endpoint.get());
                 for (auto &slice : entry.second) {
-                    if (!has_peer_alternative && local_context_inactive &&
+                    if (!context_.engine().planes_.enabled() &&
+                        !has_peer_alternative && local_context_inactive &&
                         tryHandoffToAnotherLocalWorker(slice)) {
                         processed_slice_count_++;
                     } else {
@@ -1415,10 +1416,12 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     std::unordered_map<SegmentID, std::shared_ptr<Transport::SegmentDesc>>
         segment_desc_map;
     int shared_redispatch_count = 0;
-    // Remote redispatch needs target metadata to choose a new peer RNIC.
-    // Local handoff keeps the peer RNIC fixed and only switches source RNIC, so
-    // it can skip this lookup.
-    if (!handoff_to_local_worker) {
+    // Only legacy local handoff can keep the peer NIC and skip this lookup.
+    auto &engine = context_.engine();
+    const bool joint = engine.planes_.enabled();
+    auto local =
+        joint ? engine.meta()->getSegmentDescByID(LOCAL_SEGMENT_ID) : nullptr;
+    if (joint || !handoff_to_local_worker) {
         for (auto &slice : slice_list) {
             auto target_id = slice->target_id;
             if (!segment_desc_map.count(target_id)) {
@@ -1434,6 +1437,34 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
             slice->markFailed();
             processed_slice_count_++;
         } else {
+            if (joint) {
+                const auto &peer = segment_desc_map[slice->target_id];
+                const auto failed_peer =
+                    handoff_to_local_worker
+                        ? std::string{}
+                        : getNicNameFromNicPath(slice->peerNicPath());
+                int next =
+                    local && peer
+                        ? engine.prepareNicPair(
+                              *slice, *local, *peer, {},
+                              handoff_to_local_worker ? &context_ : nullptr,
+                              failed_peer)
+                        : -1;
+                // A single remaining rail can recover after reconnect/GID
+                // rotation. Retry it only if still eligible and not paused.
+                if (next < 0 && local && peer && !handoff_to_local_worker)
+                    next = engine.prepareNicPair(*slice, *local, *peer, {});
+                if (next < 0) {
+                    LOG(ERROR) << "No same-plane RDMA retry for target "
+                               << slice->target_id;
+                    slice->markFailed();
+                } else {
+                    engine.context_list_[next]
+                        ->worker_pool_->submitPreparedPostSend({slice});
+                }
+                processed_slice_count_++;
+                continue;
+            }
             if (handoff_to_local_worker) {
                 if (tryHandoffToAnotherLocalWorker(slice)) {
                     processed_slice_count_++;
@@ -1953,6 +1984,15 @@ bool WorkerPool::hasAvailablePeerRailAlternative(
     auto peer_segment_desc =
         context_.engine().meta()->getSegmentDescByID(slice->target_id, false);
     if (!peer_segment_desc) return false;
+
+    auto &engine = context_.engine();
+    if (engine.planes_.enabled()) {
+        auto local = engine.meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        return local && engine.prepareNicPair(
+                            *slice, *local, *peer_segment_desc, {}, nullptr,
+                            getNicNameFromNicPath(failed_peer_path),
+                            /*probe=*/true) >= 0;
+    }
 
     int buffer_id = -1;
     for (size_t idx = 0; idx < peer_segment_desc->buffers.size(); ++idx) {

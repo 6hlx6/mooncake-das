@@ -113,6 +113,13 @@ class Topology {
 
     TopologyMatrix getMatrix() const { return matrix_; }
 
+    // Preserve explicit per-location exclusions. Only an unknown location
+    // may use the wildcard, never a missing NIC in a known location.
+    int devicePreference(const std::string &location,
+                         const std::string &nic) const;
+
+    bool useRoundRobin() const { return use_round_robin_; }
+
     const std::vector<std::string> &getHcaList() const { return hca_list_; }
 
    private:

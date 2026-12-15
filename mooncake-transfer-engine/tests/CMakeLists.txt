@@ -1,5 +1,9 @@
 set(WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(rdma_route_test ${WORKSPACE}/rdma_route_test.cpp)
+target_include_directories(rdma_route_test PRIVATE ${WORKSPACE}/../include)
+add_test(NAME rdma_route_test COMMAND rdma_route_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(adaptive_congestion_control_test
                  ${WORKSPACE}/adaptive_congestion_control_test.cpp)

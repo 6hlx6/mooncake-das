@@ -1059,6 +1059,14 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
 
 std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
     const std::string &peer_nic_path, int cq_index) {
+    // Shared by active connects, passive handshakes and cached endpoints.
+    if (engine_.planes_.enabled() &&
+        !engine_.planes_.allows(device_name_,
+                                getNicNameFromNicPath(peer_nic_path))) {
+        LOG(ERROR) << "Rejected RDMA plane mismatch or unknown NIC: "
+                   << device_name_ << " -> " << peer_nic_path;
+        return nullptr;
+    }
     if (cq_list_.empty()) {
         LOG(ERROR) << "No CQ available for endpoint on " << deviceName();
         return nullptr;

@@ -44,6 +44,7 @@
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/worker_pool.h"
 
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
 #include "transport/hylink_transport/hylink_transport.h"
@@ -312,6 +313,10 @@ RdmaTransport::~RdmaTransport() {
 int RdmaTransport::install(std::string &local_server_name,
                            std::shared_ptr<TransferMetadata> meta,
                            std::shared_ptr<Topology> topo) {
+    if (!planes_.configure(std::getenv("MC_RDMA_NIC_PLANES"))) {
+        LOG(ERROR) << "Invalid MC_RDMA_NIC_PLANES; expected nic=plane,...";
+        return ERR_INVALID_ARGUMENT;
+    }
     if (topo == nullptr) {
         LOG(ERROR) << "RdmaTransport: missing topology";
         return ERR_INVALID_ARGUMENT;
@@ -1273,6 +1278,80 @@ Status RdmaTransport::submitTransferTaskWithSeal(
     return status;
 }
 
+// Both the initial submission and fault recovery bind the complete pair.
+// Never let a subsequent single-ended device lookup replace one half.
+int RdmaTransport::prepareNicPair(Slice &slice, const SegmentDesc &local,
+                                  const SegmentDesc &peer,
+                                  std::string_view hint,
+                                  const RdmaContext *failed_local,
+                                  std::string_view failed_peer, bool probe) {
+    int src_id = -1, dst_id = -1;
+    const auto addr = reinterpret_cast<uint64_t>(slice.source_addr);
+    const auto dest = slice.rdma.dest_addr;
+    if (bytesUntilBufferEnd(&local, addr, false, &src_id) < slice.length ||
+        bytesUntilBufferEnd(&peer, dest, true, &dst_id) < slice.length ||
+        src_id < 0 || dst_id < 0)
+        return -1;
+
+    const auto &src = local.buffers[src_id];
+    const auto &dst = peer.buffers[dst_id];
+    const auto from = resolveBufferLocation(src, addr);
+    const auto to = resolveBufferLocation(dst, dest);
+    const auto &config = globalConfig();
+    auto pair = rdma::selectPair(
+        planes_, local.devices, peer.devices, src.lkey, dst.rkey, hint,
+        [&](size_t i) {
+            if (i >= context_list_.size()) return -1;
+            const auto &ctx = context_list_[i];
+            const auto &name = local.devices[i].name;
+            if (!ctx || ctx.get() == failed_local || !ctx->active() ||
+                !ctx->worker_pool_ || ctx->device_name_ != name)
+                return -1;
+            return local.topology.devicePreference(from, name);
+        },
+        [&](size_t j) {
+            const auto &name = peer.devices[j].name;
+            return name == failed_peer
+                       ? -1
+                       : peer.topology.devicePreference(to, name);
+        },
+        [&](size_t i, size_t j) {
+            auto &ctx = *context_list_[i];
+            const auto &path = peer.internedNicPath(j);
+            return !ctx.isConnectPaused(path) &&
+                   ctx.worker_pool_->isRailAvailable(path);
+        },
+        [&](const auto &a, const auto &b) {
+            if (!config.enable_hca_peer_affinity)
+                return config.enable_dest_device_affinity && a == b;
+            auto it = config.nic_peer_affinity.find(a);
+            return it != config.nic_peer_affinity.end() &&
+                   std::find(it->second.begin(), it->second.end(), b) !=
+                       it->second.end();
+        },
+        local.topology.useRoundRobin(),
+        [] { return SimpleRandom::Get().next(); }, probe);
+    if (probe || pair.local < 0) return pair.local;
+    slice.rdma.source_lkey = src.lkey[pair.local];
+    slice.rdma.dest_rkey = dst.rkey[pair.peer];
+    slice.interned_peer_nic_path = &peer.internedNicPath(pair.peer);
+    slice.rdma.endpoint = nullptr;
+    slice.ts = 0;
+    if (config.log_rdma_slice_affinity) {
+        slice.source_location = from;
+        VLOG(1) << "RDMA slice affinity: source_location=" << from
+                << ", target_location=" << to
+                << ", local_device_name=" << local.devices[pair.local].name
+                << ", peer_device_name=" << peer.devices[pair.peer].name
+                << ", target_id=" << slice.target_id
+                << ", source_addr=" << slice.source_addr
+                << ", dest_addr=" << reinterpret_cast<void *>(dest)
+                << ", length=" << slice.length
+                << ", retry_cnt=" << slice.rdma.retry_cnt;
+    }
+    return pair.local;
+}
+
 Status RdmaTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
     std::unordered_map<std::shared_ptr<RdmaContext>, std::vector<Slice *>>
@@ -1298,7 +1377,10 @@ Status RdmaTransport::submitTransferTask(
     auto flush_pending_slices = [&]() {
         for (auto &entry : slices_to_post) {
             if (entry.second.empty()) continue;
-            entry.first->submitPostSend(entry.second);
+            if (planes_.enabled())
+                entry.first->worker_pool_->submitPreparedPostSend(entry.second);
+            else
+                entry.first->submitPostSend(entry.second);
             entry.second.clear();
         }
         pending_slice_count = 0;
@@ -1360,7 +1442,7 @@ Status RdmaTransport::submitTransferTask(
                              metadata_->getSegmentDescByID(request.target_id))
                     .first;
         }
-        const auto &target_segment_desc = target_desc_it->second;
+        auto &target_segment_desc = target_desc_it->second;
         if (request.target_id != last_remote_target_id) {
             last_remote_buffer_id = -1;
             last_remote_target_id = request.target_id;
@@ -1378,7 +1460,8 @@ Status RdmaTransport::submitTransferTask(
                     last_local_device_buffer_id == last_local_buffer_id
                 ? last_local_device_id
                 : -1;
-        if (local_device_cache.select(
+        if (planes_.enabled() ||
+            local_device_cache.select(
                 local_segment_desc, (uint64_t)request.source, request.length,
                 request_buffer_id, request_device_id, [&] {
                     return selectDevice(
@@ -1423,7 +1506,33 @@ Status RdmaTransport::submitTransferTask(
             int buffer_id = -1, device_id = -1,
                 retry_cnt = request.advise_retry_cnt;
             bool found_device = false;
-            if (request_buffer_id >= 0 && request_device_id >= 0) {
+            if (planes_.enabled()) {
+                auto prepare = [&] {
+                    return target_segment_desc
+                               ? prepareNicPair(*slice, *local_segment_desc,
+                                                *target_segment_desc,
+                                                request_hint)
+                               : -1;
+                };
+                device_id = prepare();
+                if (device_id < 0) {
+                    target_segment_desc =
+                        metadata_->getSegmentDescByID(request.target_id, true);
+                    slice_calc.target_desc = target_segment_desc.get();
+                    last_remote_buffer_id = -1;
+                    // A refreshed registration may split the old target MR.
+                    slice->length = slice_calc.calculate(offset);
+                    device_id = prepare();
+                }
+                if (device_id < 0) {
+                    fail_task_and_cleanup(task, slice, current_task_index);
+                    return Status::InvalidArgument(
+                        "No registered, active same-plane RDMA pair for "
+                        "target " +
+                        std::to_string(request.target_id));
+                }
+                found_device = true;
+            } else if (request_buffer_id >= 0 && request_device_id >= 0) {
                 auto &request_context = context_list_[request_device_id];
                 if (request_context && request_context->active()) {
                     found_device = true;
@@ -1483,9 +1592,11 @@ Status RdmaTransport::submitTransferTask(
                                                    std::to_string(device_id) +
                                                    " is not active");
                 }
-                slice->rdma.source_lkey =
-                    local_segment_desc->buffers[buffer_id].lkey[device_id];
-                if (globalConfig().log_rdma_slice_affinity) {
+                if (!planes_.enabled())
+                    slice->rdma.source_lkey =
+                        local_segment_desc->buffers[buffer_id].lkey[device_id];
+                if (!planes_.enabled() &&
+                    globalConfig().log_rdma_slice_affinity) {
                     slice->source_location = resolveBufferLocation(
                         local_segment_desc->buffers[buffer_id],
                         reinterpret_cast<uint64_t>(slice->source_addr));
@@ -1587,6 +1698,8 @@ int RdmaTransport::sendNativeNotify(
             break;
         }
     auto path = MakeNicPath(peer->nicPathServerName(), device->name);
+    if (!planes_.allows(context->deviceName(), device->name))
+        return ERR_NOT_IMPLEMENTED;
     auto lifecycle_lock = context->lockEndpointLifecycle(path);
     if (!context->active() || context->isConnectPaused(path))
         return ERR_ENDPOINT;

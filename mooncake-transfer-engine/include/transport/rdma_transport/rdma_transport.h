@@ -31,6 +31,7 @@
 
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/rdma_transport/rdma_route.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -154,6 +155,12 @@ class RdmaTransport : public Transport {
 
    private:
     int initializeRdmaResources();
+
+    rdma::NicPlanes planes_;
+    int prepareNicPair(Slice &slice, const SegmentDesc &local,
+                       const SegmentDesc &peer, std::string_view hint,
+                       const RdmaContext *failed_local = nullptr,
+                       std::string_view failed_peer = {}, bool probe = false);
 
     int startHandshakeDaemon(std::string &local_server_name);
 

@@ -76,6 +76,7 @@ class ClassicRdmaCongestionControl {
 
 class WorkerPoolTestPeer;
 class WorkerPool {
+    friend class RdmaTransport;
     friend class WorkerPoolTestPeer;
 
    public:
@@ -101,10 +102,7 @@ class WorkerPool {
    private:
     using SliceList = std::vector<Transport::Slice *>;
 
-    // Enqueue slices that were prepared by another WorkerPool. Used for
-    // local-NIC failure handoff: the original worker keeps the remote path
-    // fixed, updates the local lkey, and pushes the slice to this context's
-    // worker queue.
+    // Enqueue a fully bound NIC pair after joint selection or local handoff.
     int submitPreparedPostSend(
         const std::vector<Transport::Slice *> &slice_list);
     void enqueuePreparedSlices(const SliceList &slice_list,
