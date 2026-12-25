@@ -166,6 +166,7 @@ class SubmitTransferTaskTest : public ::testing::Test {
     // one MR on GPU 0, or with `split_gpus` one block on GPU 0 followed by
     // one on GPU 1.
     static constexpr uint64_t kGpuAddr = 0x1000000;
+    static constexpr uint64_t kHostAddr = 0x2000000;
     void addGpuTarget(size_t source_mrs, size_t source_blocks = 1,
                       bool split_gpus = false) {
         const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -193,6 +194,31 @@ class SubmitTransferTaskTest : public ::testing::Test {
             source.addr = kGpuAddr + block_size_;
             desc->buffers.push_back(source);
         }
+        desc->rebuildBufferRangeIndex();
+        metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
+                                   std::move(desc));
+    }
+
+    // Keep a CPU source on the local NUMA node and add a peer CPU buffer on
+    // the other NUMA node. This exercises the same remote-range selection as
+    // the GPU helper without requiring a device allocation.
+    void addHostTarget() {
+        const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        auto desc = std::make_shared<SegmentDesc>(*original);
+        ASSERT_EQ(desc->topology.parse(
+                      R"({"cpu:0": [["mlx5_local"], []],)"
+                      R"("cpu:1": [["mlx5_global"], []]})"),
+                  0);
+        ASSERT_EQ(desc->topology.getHcaList(), original->topology.getHcaList());
+        BufferDesc source = desc->buffers[0];
+        desc->buffers.clear();
+        source.name = "cpu:0";
+        source.addr = kBufferAddr;
+        source.length = block_size_;
+        desc->buffers.push_back(source);
+        source.name = "cpu:1";
+        source.addr = kHostAddr;
+        desc->buffers.push_back(source);
         desc->rebuildBufferRangeIndex();
         metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
                                    std::move(desc));
@@ -582,6 +608,16 @@ struct PreferDestNicOn {
     ~PreferDestNicOn() { globalConfig().rdma_write_prefer_dest_nic = old; }
 };
 
+struct PeerNicPreferenceOn {
+    explicit PeerNicPreferenceOn(bool &value) : value_(value), old_(value) {
+        value_ = true;
+    }
+    ~PeerNicPreferenceOn() { value_ = old_; }
+
+    bool &value_;
+    bool old_;
+};
+
 Transport::TransferRequest makeRequest(Transport::TransferRequest::OpCode op,
                                        uint64_t source, size_t length,
                                        uint64_t target) {
@@ -672,6 +708,51 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(global_device_id_));
     EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
               lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, HostWriteUsesTheDestinationNic) {
+    PeerNicPreferenceOn on(globalConfig().rdma_write_prefer_dest_host_nic);
+    addHostTarget();
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        makeRequest(WRITE, kBufferAddr, block_size_, kHostAddr),
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, GpuReadUsesTheSourceNic) {
+    PeerNicPreferenceOn on(globalConfig().rdma_read_prefer_source_gpu_nic);
+    addGpuTarget(1);
+    const auto READ = Transport::TransferRequest::READ;
+    std::vector<Transport::TransferRequest> requests = {
+        makeRequest(READ, kBufferAddr, block_size_, kGpuAddr),
+        makeRequest(READ, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, HostReadUsesTheSourceNic) {
+    PeerNicPreferenceOn on(globalConfig().rdma_read_prefer_source_host_nic);
+    addHostTarget();
+    const auto READ = Transport::TransferRequest::READ;
+    std::vector<Transport::TransferRequest> requests = {
+        makeRequest(READ, kBufferAddr, block_size_, kHostAddr),
+        makeRequest(READ, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
 }
 
 }  // namespace

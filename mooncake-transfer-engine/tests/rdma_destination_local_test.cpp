@@ -49,6 +49,15 @@ class DestinationNic : public ::testing::Test {
             return "!";
         return std::string(name);
     }
+    std::string peerNic(RdmaTransport::PeerMemoryType &memory_type,
+                        uint64_t offset = 4096, size_t length = 32) {
+        std::string_view name;
+        int buffer = -1, device = -1;
+        if (RdmaTransport::selectPeerNic(&peer, offset, length, name,
+                                         memory_type, buffer, device))
+            return "!";
+        return std::string(name);
+    }
     TransferMetadata::SegmentDesc peer;
 };
 
@@ -75,6 +84,14 @@ TEST_F(DestinationNic, NamesThePeersPickAndTheSenderUsesIt) {
 TEST_F(DestinationNic, IsEmptyForHostMemory) {
     peer.buffers[0].name = "cpu:0";
     EXPECT_EQ(nic(), "");
+}
+
+TEST_F(DestinationNic, NamesThePeersPickForHostMemory) {
+    peer.buffers[0].name = "cpu:0";
+    RdmaTransport::PeerMemoryType memory_type =
+        RdmaTransport::PeerMemoryType::UNKNOWN;
+    EXPECT_EQ(peerNic(memory_type), "rail0");
+    EXPECT_EQ(memory_type, RdmaTransport::PeerMemoryType::HOST);
 }
 
 TEST_F(DestinationNic, FailsWhenNoSinglePeerMrCoversTheRange) {
@@ -140,6 +157,9 @@ GlobalConfig loadedConfig() {
 TEST(DestinationNicConfig, ImpliesDestinationAffinity) {
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "0");
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", nullptr);
+    EnvVar host_write("MC_RDMA_WRITE_PREFER_DEST_HOST_NIC", nullptr);
+    EnvVar gpu_read("MC_RDMA_READ_PREFER_SOURCE_GPU_NIC", nullptr);
+    EnvVar host_read("MC_RDMA_READ_PREFER_SOURCE_HOST_NIC", nullptr);
     {
         EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "true");
         const auto config = loadedConfig();
@@ -156,22 +176,46 @@ TEST(DestinationNicConfig, ImpliesDestinationAffinity) {
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
 }
 
+TEST(DestinationNicConfig, SupportsEveryPeerMemoryOperation) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "0");
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", nullptr);
+    EnvVar gpu_write("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
+    EnvVar host_write("MC_RDMA_WRITE_PREFER_DEST_HOST_NIC", "1");
+    EnvVar gpu_read("MC_RDMA_READ_PREFER_SOURCE_GPU_NIC", "1");
+    EnvVar host_read("MC_RDMA_READ_PREFER_SOURCE_HOST_NIC", "1");
+    const auto config = loadedConfig();
+    EXPECT_TRUE(config.rdma_write_prefer_dest_nic);
+    EXPECT_TRUE(config.rdma_write_prefer_dest_host_nic);
+    EXPECT_TRUE(config.rdma_read_prefer_source_gpu_nic);
+    EXPECT_TRUE(config.rdma_read_prefer_source_host_nic);
+    EXPECT_TRUE(config.enable_dest_device_affinity);
+}
+
 TEST(DestinationNicConfig, YieldsToHcaPeerAffinity) {
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "0");
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
     EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
+    EnvVar host_write("MC_RDMA_WRITE_PREFER_DEST_HOST_NIC", "1");
+    EnvVar gpu_read("MC_RDMA_READ_PREFER_SOURCE_GPU_NIC", "1");
+    EnvVar host_read("MC_RDMA_READ_PREFER_SOURCE_HOST_NIC", "1");
     const auto config = loadedConfig();
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
+    EXPECT_FALSE(config.rdma_write_prefer_dest_host_nic);
+    EXPECT_FALSE(config.rdma_read_prefer_source_gpu_nic);
+    EXPECT_FALSE(config.rdma_read_prefer_source_host_nic);
     EXPECT_FALSE(config.enable_dest_device_affinity);
     EXPECT_TRUE(config.enable_hca_peer_affinity);
 }
 
-TEST(DestinationNicConfig, AllThreeKeepTheAffinityClashAsIs) {
+TEST(DestinationNicConfig, PeerNicPreferenceKeepsAffinityClashAsIs) {
     // The option yields to HCA peer affinity first; the existing clash between
     // the two affinities then turns both off, as without the option.
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "1");
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
     EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
+    EnvVar host_write("MC_RDMA_WRITE_PREFER_DEST_HOST_NIC", nullptr);
+    EnvVar gpu_read("MC_RDMA_READ_PREFER_SOURCE_GPU_NIC", nullptr);
+    EnvVar host_read("MC_RDMA_READ_PREFER_SOURCE_HOST_NIC", nullptr);
     const auto config = loadedConfig();
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
     EXPECT_FALSE(config.enable_dest_device_affinity);

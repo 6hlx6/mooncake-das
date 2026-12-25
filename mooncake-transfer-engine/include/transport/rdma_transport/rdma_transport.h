@@ -160,6 +160,18 @@ class RdmaTransport : public Transport {
     void notifyWorkerThread();
 
    public:
+    enum class PeerMemoryType { UNKNOWN, GPU, HOST };
+
+    // Select the HCA preferred by the peer topology for the remote range.
+    // The returned name points into the peer HCA list and is empty when the
+    // buffer location is unknown. The caller decides whether the memory type
+    // is enabled for the current operation.
+    static int selectPeerNic(SegmentDesc *peer, uint64_t offset, size_t length,
+                             std::string_view &nic, PeerMemoryType &memory_type,
+                             int &buffer_id, int &device_id,
+                             int hint_buffer_id = -1,
+                             int hint_device_id = -1);
+
     // MC_RDMA_WRITE_PREFER_DEST_NIC: selectDevice() on the peer for a WRITE's
     // destination range. `nic` names the HCA the peer's topology picks when
     // the range lies in one of its GPU buffers, and is empty otherwise; it

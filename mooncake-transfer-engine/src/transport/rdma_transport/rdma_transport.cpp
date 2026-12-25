@@ -86,12 +86,35 @@ int RdmaTransport::selectDestinationNic(SegmentDesc *peer, uint64_t offset,
                                         int &buffer_id, int &device_id,
                                         int hint_buffer_id,
                                         int hint_device_id) {
+    PeerMemoryType memory_type = PeerMemoryType::UNKNOWN;
+    const int rc = selectPeerNic(peer, offset, length, nic, memory_type,
+                                 buffer_id, device_id, hint_buffer_id,
+                                 hint_device_id);
+    if (rc) return rc;
+    if (memory_type != PeerMemoryType::GPU) nic = {};
+    return 0;
+}
+
+int RdmaTransport::selectPeerNic(SegmentDesc *peer, uint64_t offset,
+                                  size_t length, std::string_view &nic,
+                                  PeerMemoryType &memory_type, int &buffer_id,
+                                  int &device_id, int hint_buffer_id,
+                                  int hint_device_id) {
     nic = {};
+    memory_type = PeerMemoryType::UNKNOWN;
     const int rc = selectDevice(peer, offset, length, buffer_id, device_id, 0,
                                 hint_buffer_id, hint_device_id);
     if (rc) return rc;
+
+    const auto location = resolveBufferLocation(peer->buffers[buffer_id],
+                                                offset);
+    if (location.starts_with(GPU_PREFIX))
+        memory_type = PeerMemoryType::GPU;
+    else if (location.starts_with("cpu:"))
+        memory_type = PeerMemoryType::HOST;
+
     const auto &hcas = peer->topology.getHcaList();
-    if (peer->buffers[buffer_id].name.starts_with(GPU_PREFIX) &&
+    if (memory_type != PeerMemoryType::UNKNOWN && device_id >= 0 &&
         static_cast<size_t>(device_id) < hcas.size())
         nic = hcas[device_id];
     return 0;
@@ -1360,7 +1383,12 @@ Status RdmaTransport::submitTransferTask(
     int last_remote_device_id = -1;
     int last_remote_device_buffer_id = -1;
     SegmentID last_remote_target_id = static_cast<SegmentID>(-1);
-    const bool prefer_dest_nic = globalConfig().rdma_write_prefer_dest_nic;
+    const auto &config = globalConfig();
+    const bool prefer_peer_nic =
+        config.rdma_write_prefer_dest_nic ||
+        config.rdma_write_prefer_dest_host_nic ||
+        config.rdma_read_prefer_source_gpu_nic ||
+        config.rdma_read_prefer_source_host_nic;
     while (task_index < task_list.size()) {
         assert(task_list[task_index]);
         auto &task = *task_list[task_index];
@@ -1386,21 +1414,41 @@ Status RdmaTransport::submitTransferTask(
             last_remote_device_buffer_id = -1;
             last_remote_target_id = request.target_id;
         }
-        // MC_RDMA_WRITE_PREFER_DEST_NIC: a WRITE into the peer's GPU memory
-        // starts from the HCA the peer's topology picks for that GPU.
-        const bool write_dest_nic =
-            prefer_dest_nic && request.opcode == TransferRequest::WRITE;
-        auto destination_nic = [&](uint64_t offset, size_t length,
+        // A peer-memory preference uses the HCA selected by the remote
+        // topology for this request's target range. WRITE treats that range
+        // as the peer destination, while READ treats it as the peer source.
+        auto peer_memory_nic_enabled = [&](TransferRequest::OpCode opcode,
+                                           PeerMemoryType memory_type) {
+            if (opcode == TransferRequest::WRITE &&
+                memory_type == PeerMemoryType::GPU)
+                return config.rdma_write_prefer_dest_nic;
+            if (opcode == TransferRequest::WRITE &&
+                memory_type == PeerMemoryType::HOST)
+                return config.rdma_write_prefer_dest_host_nic;
+            if (opcode == TransferRequest::READ &&
+                memory_type == PeerMemoryType::GPU)
+                return config.rdma_read_prefer_source_gpu_nic;
+            if (opcode == TransferRequest::READ &&
+                memory_type == PeerMemoryType::HOST)
+                return config.rdma_read_prefer_source_host_nic;
+            return false;
+        };
+        auto peer_memory_nic = [&](uint64_t offset, size_t length,
                                    std::string_view &nic) {
             int buffer_id = -1, device_id = -1;
+            PeerMemoryType memory_type = PeerMemoryType::UNKNOWN;
             const int hint_device_id =
                 last_remote_device_buffer_id == last_remote_buffer_id
                     ? last_remote_device_id
                     : -1;
-            const int rc = selectDestinationNic(
-                target_segment_desc.get(), offset, length, nic, buffer_id,
-                device_id, last_remote_buffer_id, hint_device_id);
+            const int rc = selectPeerNic(
+                target_segment_desc.get(), offset, length, nic, memory_type,
+                buffer_id, device_id, last_remote_buffer_id, hint_device_id);
             if (rc == 0) {
+                if (!peer_memory_nic_enabled(request.opcode, memory_type)) {
+                    nic = {};
+                    return rc;
+                }
                 last_remote_buffer_id = buffer_id;
                 last_remote_device_id = device_id;
                 last_remote_device_buffer_id = buffer_id;
@@ -1419,9 +1467,9 @@ Status RdmaTransport::submitTransferTask(
             // A destination range that no single remote MR covers may span
             // two GPUs; its slices end at remote MR boundaries, so each one
             // selects with its own destination.
-            if (request_hint.empty() && write_dest_nic)
+            if (request_hint.empty() && prefer_peer_nic)
                 select_per_slice =
-                    destination_nic(request.target_offset, request.length,
+                    peer_memory_nic(request.target_offset, request.length,
                                     request_hint) != 0;
         }
         const int local_hint_device_id =
@@ -1495,8 +1543,8 @@ Status RdmaTransport::submitTransferTask(
                 std::string_view slice_hint;
                 if (retry_cnt == 0) {
                     slice_hint = nic_hint_name(request.nic_hint);
-                    if (slice_hint.empty() && write_dest_nic)
-                        destination_nic(slice->rdma.dest_addr, slice->length,
+                    if (slice_hint.empty() && prefer_peer_nic)
+                        peer_memory_nic(slice->rdma.dest_addr, slice->length,
                                         slice_hint);
                 }
                 const int slice_hint_device_id =
